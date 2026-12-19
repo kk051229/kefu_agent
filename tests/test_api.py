@@ -90,7 +90,7 @@ def test_登录成功拿到令牌(monkeypatch):
 
 def test_密码错返回401(monkeypatch):
     _装上假用户表(monkeypatch)
-    r = client.post("/login", json={"user_id": "u001", "password": "错的"})
+    r = client.post("/login", json={"user_id": "u001", "password": "错的密码123"})
     assert r.status_code == 401
 
 
@@ -106,7 +106,7 @@ def test_注册成功_存的是哈希(monkeypatch):
     monkeypatch.setattr(api.db, "create_user",
                         lambda uid, h: 注册记录.append((uid, h)))
 
-    r = client.post("/register", json={"user_id": "u9", "password": "pw"})
+    r = client.post("/register", json={"user_id": "u9", "password": "pw123456"})
     assert r.status_code == 200
     assert 注册记录[0][0] == "u9"
     assert 注册记录[0][1].startswith("pbkdf2_sha256$")                 # 存的是哈希不是明文
@@ -114,7 +114,7 @@ def test_注册成功_存的是哈希(monkeypatch):
 
 def test_重复注册返回409(monkeypatch):
     _装上假用户表(monkeypatch)
-    r = client.post("/register", json={"user_id": "u001", "password": "pw"})
+    r = client.post("/register", json={"user_id": "u001", "password": "pw123456"})
     assert r.status_code == 409
 
 
@@ -123,7 +123,7 @@ def test_登录尝试太频繁返回429(monkeypatch):
     _装上假用户表(monkeypatch)
 
     for _ in range(限流.登录每分钟上限):
-        r = client.post("/login", json={"user_id": "u001", "password": "错的"})
+        r = client.post("/login", json={"user_id": "u001", "password": "错的密码123"})
         assert r.status_code == 401
 
     # 第 6 次直接拦下——连正确密码都不让试了
@@ -333,3 +333,14 @@ def test_清空历史并且落盘(tmp_path, monkeypatch):
 def test_历史接口要登录():
     assert client.get("/history").status_code == 401
     assert client.delete("/history").status_code == 401
+
+
+def test_trace接口返回当前用户(monkeypatch):
+    token = _拿令牌(monkeypatch)
+    monkeypatch.setattr(
+        api.trace, "最近",
+        lambda user_id, limit=20: [{"request_id": "r1", "user_id": user_id}],
+    )
+    r = client.get("/traces", headers=token)
+    assert r.status_code == 200
+    assert r.json()["traces"][0]["request_id"] == "r1"

@@ -1,16 +1,31 @@
-import os
-import json
-import hashlib
+"""政策知识库 + 向量检索。
 
-import embedding
+一个重要的设计决定：**相似度在 Python 里显式计算 cosine，不依赖 Chroma 返回的 distance。**
+
+原因：Chroma 不同版本/不同建库方式可能用 l2 或 cosine。这个项目的旧 `chroma_data`
+就是 l2 建出来的，代码却按 cosine 写阈值；一旦换机器重建索引，距离尺度会变，
+0.95 的拒答阈值会静默失效。自己算 cosine 以后，阈值不再依赖向量库的实现。
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+
 import chromadb
+
 import chunking
+import embedding
+import retrieval
+
+根目录 = Path(__file__).resolve().parent
+向量缓存文件 = Path(os.getenv("VECTORS_FILE", str(根目录 / "vectors.json")))
+chroma目录 = Path(os.getenv("CHROMA_DIR", str(根目录 / "chroma_data")))
+集合名 = os.getenv("COLLECTION_NAME", "policies")
+
+# 兜底阈值：先用 0.50，最终以 rag_eval.py 在 dev 集上的结果为准。
+余弦阈值 = float(os.getenv("RAG_COSINE_THRESHOLD", "0.50"))
 
 embedder = embedding.EmbeddingModel()
-
-# 向量缓存：键 = 内容的 SHA256 指纹，值 = 向量
-# 用"内容指纹"而不是"位置对齐"：知识库增删改都不会让向量错位
-向量缓存文件 = "vectors.json"
 
 
 def 内容指纹(text):
@@ -18,7 +33,7 @@ def 内容指纹(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-# 知识库：公司的政策文档（RAG v2 版：20 条，向量检索）
+# 知识库：公司的政策文档（20 条短政策）
 # keywords 是 v0 关键词检索时代留下的，现在靠向量检索用不到，留作后续混合检索
 KNOWLEDGE = [
     {
@@ -106,47 +121,98 @@ KNOWLEDGE = [
 
 # ============ 长文档：切块后和小条目一起入库 ============
 # 短政策天然就是"一条 = 一块"；长文档必须先切块，否则整篇一个向量会被平均掉。
-文档块们 = chunking.加载文档("docs")
+文档块们 = chunking.加载文档(str(根目录 / "docs"))
 
-# 统一成"条目"：每条都必须有 id 和 content
+# 统一成"条目"：每条都必须有 id、content、source
 # 短条目沿用 p0~p19（评测集认这些 id），文档块用 d0_0、d0_1……（d=文档，0=第几个文件）
 for i, item in enumerate(KNOWLEDGE):
     item["id"] = f"p{i}"
+    item["source"] = "政策库"
+for item in 文档块们:
+    item.setdefault("source", "长文档")
+
 条目们 = KNOWLEDGE + 文档块们
+
+# 混合检索：Dense 负责语义，BM25 负责订单号/型号/政策术语这种精确词
+条目索引 = {item["id"]: item for item in 条目们}
+bm25索引 = retrieval.BM25([item["content"] for item in 条目们])
 
 
 def 读取缓存():
-    """读向量缓存；兼容旧版“列表”格式，自动迁移成“哈希字典”格式。"""
-    if not os.path.exists(向量缓存文件):
+    """读向量缓存。
+
+    支持两种旧格式：
+    - list：按位置对齐的旧版，迁移成内容哈希；
+    - 扁平 dict：只有 hash -> vector；
+    新格式：{"model": ..., "dim": ..., "vectors": {...}}。
+    模型/维度对不上时直接丢弃缓存，宁可多调一次 API，也不能拿错维度的向量。
+    """
+    if not 向量缓存文件.exists():
         return {}
-    with open(向量缓存文件, "r", encoding="utf-8") as f:
-        缓存 = json.load(f)
-    if isinstance(缓存, list):
-        # 旧格式按位置对齐；此刻顺序还对，趁机迁移成哈希字典
-        return {内容指纹(item["content"]): vec for item, vec in zip(KNOWLEDGE, 缓存)}
-    return 缓存
+    try:
+        with open(向量缓存文件, "r", encoding="utf-8") as f:
+            数据 = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    if isinstance(数据, list):
+        return {
+            内容指纹(item["content"]): vec
+            for item, vec in zip(KNOWLEDGE, 数据)
+        }
+    if isinstance(数据, dict) and "vectors" in 数据:
+        if 数据.get("model") not in (None, embedding.模型名):
+            return {}
+        if 数据.get("dim") not in (None, embedding.向量维度):
+            return {}
+        return 数据["vectors"]
+    if isinstance(数据, dict):
+        return 数据
+    return {}
+
+
+def 写缓存(缓存):
+    """原子写缓存，避免写一半把 vectors.json 弄坏。"""
+    向量缓存文件.parent.mkdir(parents=True, exist_ok=True)
+    临时 = 向量缓存文件.with_suffix(".json.tmp")
+    with open(临时, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "model": embedding.模型名,
+                "dim": embedding.向量维度,
+                "vectors": 缓存,
+            },
+            f,
+            ensure_ascii=False,
+        )
+    os.replace(临时, 向量缓存文件)
 
 
 缓存 = 读取缓存()
 缓存有更新 = False
+缺失 = [item for item in 条目们 if 内容指纹(item["content"]) not in 缓存]
 
-for item in 条目们:
-    指纹 = 内容指纹(item["content"])
-    if 指纹 in 缓存:
-        item["vector"] = 缓存[指纹]                       # 命中：零 API 成本
-    else:
-        item["vector"] = embedder.embed(item["content"])  # 未命中：调 API 并补进缓存
-        缓存[指纹] = item["vector"]
+if 缺失:
+    # 批量 embedding：一次请求，启动时不用打 30 次 API
+    新向量 = embedder.embed_many([item["content"] for item in 缺失])
+    for item, vec in zip(缺失, 新向量):
+        指纹 = 内容指纹(item["content"])
+        缓存[指纹] = vec
         缓存有更新 = True
 
+for item in 条目们:
+    item["vector"] = 缓存[内容指纹(item["content"])]
+
 if 缓存有更新:
-    with open(向量缓存文件, "w", encoding="utf-8") as f:
-        json.dump(缓存, f, ensure_ascii=False)             # 下次启动直接命中
+    写缓存(缓存)
 
 
-client = chromadb.PersistentClient(path="chroma_data")
+# ============ Chroma：只负责候选召回，不负责最终阈值 ============
+chroma目录.mkdir(parents=True, exist_ok=True)
+client = chromadb.PersistentClient(path=str(chroma目录))
 collection = client.get_or_create_collection(
-    name="policies",
+    name=集合名,
+    # 新库会按 cosine 建；旧库可能已经是 l2，下面的检索会自己算 cosine，所以不受影响。
     metadata={"hnsw:space": "cosine"},
 )
 
@@ -154,6 +220,7 @@ collection.upsert(
     ids=[item["id"] for item in 条目们],
     documents=[item["content"] for item in 条目们],
     embeddings=[item["vector"] for item in 条目们],
+    metadatas=[{"source": item.get("source", "政策库")} for item in 条目们],
 )
 
 # 文档改短了、块变少了 → 旧 id 还赖在库里，必须清掉，否则会检索出不存在的"幽灵段落"
@@ -162,3 +229,153 @@ collection.upsert(
 过期ids = 旧ids - 新ids
 if 过期ids:
     collection.delete(ids=list(过期ids))
+
+
+def 检索向量(query_vec, top_k=3, 阈值=None):
+    """返回按 cosine 分数降序、且分数 >= 阈值的命中。
+
+    先召回 top_k，再在 Python 里算 cosine。这样不管 Chroma 用 l2 还是 cosine，
+    阈值语义都一样。
+    """
+    阈值 = 余弦阈值 if 阈值 is None else 阈值
+    result = collection.query(
+        query_embeddings=[query_vec],
+        n_results=top_k,
+        include=["documents", "embeddings", "metadatas", "distances"],
+    )
+
+    docs = (result.get("documents") or [[]])[0]
+    embs = (result.get("embeddings") or [[]])[0]
+    metas = (result.get("metadatas") or [[]])[0] or [{} for _ in docs]
+    ids = (result.get("ids") or [[]])[0]
+
+    命中 = []
+    for id_, doc, emb, meta in zip(ids, docs, embs, metas):
+        if doc is None or emb is None:
+            continue
+        分数 = embedding.cosine(query_vec, emb)
+        命中.append({
+            "id": id_,
+            "content": doc,
+            "source": (meta or {}).get("source", "政策库"),
+            "score": 分数,
+        })
+
+    命中.sort(key=lambda h: h["score"], reverse=True)
+    return [h for h in 命中 if h["score"] >= 阈值]
+
+
+def 混合检索向量(问题, q_vec, top_k=3, 阈值=None):
+    """BM25 + Dense + RRF + 启发式重排（传入已算好的 query 向量）。
+
+    先用 dense top1 的 cosine 做域外闸门（保持原来的拒答语义）；
+    再让 BM25 把订单号、型号、政策术语这类精确词捞回来；
+    最后用 RRF、dense、BM25、词项重合做轻量重排。
+    """
+    if not 条目们:
+        return []
+    阈值 = 余弦阈值 if 阈值 is None else 阈值
+
+    候选数 = min(max(top_k * 4, 10), len(条目们))
+    result = collection.query(
+        query_embeddings=[q_vec],
+        n_results=候选数,
+        include=["documents", "embeddings", "metadatas", "distances"],
+    )
+
+    docs = (result.get("documents") or [[]])[0]
+    embs = (result.get("embeddings") or [[]])[0]
+    metas = (result.get("metadatas") or [[]])[0] or [{} for _ in docs]
+    ids = (result.get("ids") or [[]])[0]
+
+    dense_hits = []
+    for id_, doc, emb, meta in zip(ids, docs, embs, metas):
+        if doc is None or emb is None:
+            continue
+        dense_hits.append({
+            "id": id_,
+            "content": doc,
+            "source": (meta or {}).get("source", "政策库"),
+            "score": embedding.cosine(q_vec, emb),
+        })
+    dense_hits.sort(key=lambda h: h["score"], reverse=True)
+
+    # 域外闸门：最像的 dense 都不够像，直接拒答
+    if not dense_hits or dense_hits[0]["score"] < 阈值:
+        return []
+
+    bm25_scores = {
+        item["id"]: score
+        for item, score in zip(条目们, bm25索引.分数(retrieval.分词(问题)))
+    }
+    return retrieval.混合排序(
+        问题, dense_hits, bm25_scores, 条目索引, top_k=top_k
+    )
+
+
+def 混合检索(问题, top_k=3, 阈值=None):
+    return 混合检索向量(问题, embedder.embed(问题), top_k=top_k, 阈值=阈值)
+
+
+def 检索(问题, top_k=3, 阈值=None):
+    return 混合检索(问题, top_k=top_k, 阈值=阈值)
+
+
+def 评估证据(命中, 阈值=None):
+    """给 RAG 命中打一个“证据是否充分”的启发式判断。
+
+    不是 LLM-as-a-judge，是确定性规则：
+    - top1 dense 必须过阈值；
+    - top1 要么本身够高（>= 0.56），要么比第二名有明显优势（>= 0.03）；
+    - confidence 由 top1 超过阈值的程度 + 与第二名的间隔组成。
+    """
+    阈值 = 余弦阈值 if 阈值 is None else 阈值
+    if not 命中:
+        return {"sufficient": False, "confidence": 0.0, "reason": "没有命中任何资料"}
+
+    top = 命中[0]
+    top_score = float(top.get("dense_score", top.get("score", 0.0)))
+    second_score = 0.0
+    if len(命中) > 1:
+        second_score = float(命中[1].get("dense_score", 命中[1].get("score", 0.0)))
+    margin = max(0.0, top_score - second_score)
+
+    confidence = min(1.0, 0.8 * top_score + 0.2 * min(margin, 0.2) / 0.2)
+    sufficient = top_score >= 阈值 and (top_score >= 0.56 or margin >= 0.03)
+
+    if sufficient:
+        reason = "最相关资料相关度足够，且与第二名有区分度"
+    elif top_score < 阈值:
+        reason = "最相关资料低于拒答阈值"
+    else:
+        reason = "最相关资料与第二名太接近，证据不够集中"
+    return {
+        "sufficient": sufficient,
+        "confidence": round(confidence, 3),
+        "reason": reason,
+    }
+
+
+def 自检():
+    """启动自检：用第一条知识自己的向量，应该能找回它自己，且 cosine 接近 1。
+
+    这不是业务逻辑，是防止"向量库/维度/模型"悄悄换掉之后，检索静默变坏。
+    """
+    if not 条目们:
+        return True
+    first = 条目们[0]
+    命中 = 检索向量(first["vector"], top_k=1, 阈值=-1)
+    if not 命中:
+        raise RuntimeError("检索自检失败：用自身向量没有召回任何结果")
+    if 命中[0]["id"] != first["id"]:
+        raise RuntimeError(
+            f"检索自检失败：期望 {first['id']}，实际 {命中[0]['id']}"
+        )
+    if 命中[0]["score"] < 0.99:
+        raise RuntimeError(f"检索自检失败：自身 cosine 只有 {命中[0]['score']:.4f}")
+    return True
+
+
+if __name__ == "__main__":
+    print(f"知识库条数：{collection.count()}，余弦阈值：{余弦阈值}")
+    print("自检：", "通过" if 自检() else "失败")

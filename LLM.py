@@ -1,4 +1,5 @@
 import logging
+import os
 
 from llm_base import 模型客户端
 
@@ -6,6 +7,9 @@ logger = logging.getLogger(__name__)
 
 # 进程启动以来的累计 token 用量：成本控制的第一步，是先"看得见"
 累计用量 = {"输入": 0, "输出": 0}
+
+对话模型 = os.getenv("CHAT_MODEL", "deepseek-chat")
+最大输出tokens = int(os.getenv("LLM_MAX_TOKENS", "400"))
 
 
 def _记用量(response):
@@ -43,10 +47,11 @@ class DeepSeekLLM(模型客户端):
         if tools:
             kwargs["tools"] = tools
         response = self.client.chat.completions.create(
-            model="deepseek-chat",
+            model=对话模型,
             messages=messages,
             timeout=30,  # 30 秒没响应就报错，避免网络挂起时程序无限卡住
             temperature=0.3,  # 客服场景：低温度，话术稳定、少发挥
+            max_tokens=最大输出tokens,
             **kwargs,
         )
         _记用量(response)
@@ -58,10 +63,11 @@ class DeepSeekLLM(模型客户端):
         if tools:
             kwargs["tools"] = tools
         response = await self.取异步客户端().chat.completions.create(
-            model="deepseek-chat",
+            model=对话模型,
             messages=messages,
             timeout=30,
             temperature=0.3,
+            max_tokens=最大输出tokens,
             **kwargs,
         )
         _记用量(response)
@@ -74,12 +80,13 @@ class DeepSeekLLM(模型客户端):
         流式请求烧的 token 在 /stats 里是统计不到的。
         """
         stream = await self.取异步客户端().chat.completions.create(
-            model="deepseek-chat",
+            model=对话模型,
             messages=messages,
             stream=True,
             stream_options={"include_usage": True},
             timeout=30,
             temperature=0.3,
+            max_tokens=最大输出tokens,
         )
         async for chunk in stream:
             _记用量(chunk)          # 只有最后一片带 usage，_记用量 内部会判空

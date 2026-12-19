@@ -2,6 +2,8 @@
 
 全是纯函数，不连数据库、不联网——注册/登录里用到的 db 函数换成假的。
 """
+import json
+
 import pytest
 
 import auth
@@ -62,6 +64,19 @@ def test_令牌乱写():
             auth.验证令牌(乱写)
 
 
+def test_alg_none_被拒绝():
+    """经典 JWT 攻击：把 alg 改成 none，希望服务器不验签。我们固定只认 HS256。"""
+    头 = auth._b64(json.dumps({"alg": "none", "typ": "JWT"}).encode())
+    载荷 = auth._b64(json.dumps({"sub": "u001", "exp": 9999999999}).encode())
+    with pytest.raises(auth.令牌无效):
+        auth.验证令牌(f"{头}.{载荷}.")
+
+
+def test_密码太短被拒绝(假用户表):
+    with pytest.raises(auth.登录失败):
+        auth.注册("u9", "12345")
+
+
 # ============ 注册 / 登录（数据库打假） ============
 
 @pytest.fixture
@@ -77,29 +92,29 @@ def 假用户表(monkeypatch):
 
 
 def test_注册后能登录(假用户表):
-    auth.注册("u9", "pw123")
-    assert auth.验证令牌(auth.登录("u9", "pw123")) == "u9"
+    auth.注册("u9", "pw123456")
+    assert auth.验证令牌(auth.登录("u9", "pw123456")) == "u9"
 
 
 def test_密码错登录失败(假用户表):
-    auth.注册("u9", "pw123")
+    auth.注册("u9", "pw123456")
     with pytest.raises(auth.登录失败):
-        auth.登录("u9", "pw456")
+        auth.登录("u9", "pw456789")
 
 
 def test_账号不存在和密码错_报同一句话(假用户表):
     """不透露"账号是否注册过"：不然可以拿报错一个个试，摸出哪些账号存在。"""
-    auth.注册("u9", "pw123")
+    auth.注册("u9", "pw123456")
 
     with pytest.raises(auth.登录失败) as 错密码:
-        auth.登录("u9", "错的")
+        auth.登录("u9", "错的密码123")
     with pytest.raises(auth.登录失败) as 无账号:
-        auth.登录("根本没注册", "错的")
+        auth.登录("根本没注册", "错的密码123")
 
     assert str(错密码.value) == str(无账号.value)
 
 
 def test_重复注册报错(假用户表):
-    auth.注册("u9", "pw123")
+    auth.注册("u9", "pw123456")
     with pytest.raises(auth.登录失败):
-        auth.注册("u9", "别的密码")
+        auth.注册("u9", "别的密码123")

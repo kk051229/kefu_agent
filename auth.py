@@ -69,14 +69,19 @@ def _密钥():
     密钥 = os.getenv("JWT_SECRET", "")
     if 密钥:
         return 密钥.encode("utf-8")
+
+    # 生产环境没配密钥是配置错误，不能悄悄用随机密钥——多 worker 下 A 签的令牌 B 验不过
+    if os.getenv("APP_ENV", "").lower() in ("prod", "production"):
+        raise RuntimeError("生产环境必须配置 JWT_SECRET")
+
     if _兜底密钥 is None:
         _兜底密钥 = secrets.token_hex(32)
-        logger.warning("没有配置 JWT_SECRET，本进程临时用随机密钥——重启后所有令牌都会失效")
+        logger.warning("没有配置 JWT_SECRET,本进程临时用随机密钥——重启后所有令牌都会失效")
     return _兜底密钥.encode("utf-8")
 
 
 def _b64(字节):
-    """base64url 编码，去掉尾巴上的 =（JWT 的标准写法）。"""
+    """base64url 编码，去掉尾巴上的 =(JWT 的标准写法）。"""
     return base64.urlsafe_b64encode(字节).rstrip(b"=").decode("ascii")
 
 
@@ -86,7 +91,7 @@ def _解b64(文本):
 
 
 def 签发令牌(user_id, 有效秒数=令牌有效秒数):
-    """登录成功后发一张：header.payload.signature 三段，用 . 连起来。"""
+    """登录成功后发一张:header.payload.signature 三段，用 . 连起来。"""
     现在 = int(time.time())
     头 = {"alg": "HS256", "typ": "JWT"}
     载荷 = {"sub": user_id, "iat": 现在, "exp": 现在 + 有效秒数}
@@ -110,6 +115,14 @@ def 验证令牌(令牌):
     except (AttributeError, ValueError):
         raise 令牌无效("令牌格式不对")
 
+    # 不信任 header 里的 alg：只接受 HS256，alg=none / RS256 混淆一律拒绝
+    try:
+        头 = json.loads(_解b64(头段))
+    except (ValueError, UnicodeDecodeError, TypeError):
+        raise 令牌无效("令牌头解不开")
+    if not isinstance(头, dict) or 头.get("alg") != "HS256":
+        raise 令牌无效("不支持的签名算法")
+
     前两段 = f"{头段}.{载荷段}"
     期望签名 = _b64(hmac.new(_密钥(), 前两段.encode("ascii"), hashlib.sha256).digest())
 
@@ -121,12 +134,18 @@ def 验证令牌(令牌):
         载荷 = json.loads(_解b64(载荷段))
     except (ValueError, UnicodeDecodeError):
         raise 令牌无效("令牌内容解不开")
+    if not isinstance(载荷, dict):
+        raise 令牌无效("令牌内容格式不对")
 
-    if int(载荷.get("exp", 0)) < int(time.time()):
+    try:
+        过期时间 = int(载荷.get("exp", 0))
+    except (TypeError, ValueError):
+        raise 令牌无效("令牌过期时间不合法")
+    if 过期时间 < int(time.time()):
         raise 令牌无效("令牌已过期，请重新登录")
 
     user_id = 载荷.get("sub")
-    if not user_id:
+    if not isinstance(user_id, str) or not user_id:
         raise 令牌无效("令牌里没有用户")
     return user_id
 
@@ -140,9 +159,13 @@ class 登录失败(Exception):
 def 注册(user_id, 密码):
     if not user_id or not 密码:
         raise 登录失败("账号和密码都不能为空")
+    if len(密码) < 6:
+        raise 登录失败("密码至少 6 位")
     if db.get_user(user_id) is not None:
         raise 登录失败("这个账号已经被注册了")
-    db.create_user(user_id, 生成密码哈希(密码))
+    # create_user 返回 False 说明并发下被别人抢先注册了（主键冲突）
+    if db.create_user(user_id, 生成密码哈希(密码)) is False:
+        raise 登录失败("这个账号已经被注册了")
 
 
 def 登录(user_id, 密码):

@@ -1,4 +1,4 @@
-# 不進镜像的东西：秘密、本地环境、缓存、临时数据
+﻿# 不進镜像的东西：秘密、本地环境、缓存、临时数据
 .env
 .venv
 __pycache__
@@ -15,9 +15,19 @@ memory_*.json
 # 本地 Chroma 数据库：容器启动时会用 vectors.json 的缓存重建（不花钱）
 chroma_data
 
+# Trace / 评测输出（可能含用户问题，不进镜像）
+traces.jsonl
+traces*.jsonl
+agent_eval_*.txt
+rag_eval_output*.txt
+hybrid_eval_out*.txt
+answer_eval_runs
+
 # 测试和草稿
 tests
 考试卷.md
 明天看这里.md
 ceshi.py
 实验.py
+answer_eval_*.txt
+
